@@ -1,3 +1,23 @@
+## 2.2.1
+
+* Saving no longer truncates the store file and refills it. If the app was killed
+  between the two, the file was left empty or half-written. The new contents are
+  now written to a temporary file next to the store and renamed over it, so the
+  file on disk is always either the old version or the new one.
+  * A failed write, for example on a full disk, leaves the old file untouched
+    and rethrows.
+  * Concurrent saves (un-awaited calls, isolates, processes) each use their
+    own temporary file, so they can no longer mix their contents. Saves through
+    one store are applied in call order.
+  * A symlinked store file stays a symlink, and on Linux and macOS the file's
+    permissions are kept.
+  * If the safe way is not possible, the file is written in place as before:
+    when no temporary file can be created next to the store, or when the rename
+    still fails after a few retries (Windows, when another process holds the
+    file open).
+  * Temporary files left behind by a killed process are deleted when the store
+    is next opened.
+
 ## 2.2.0
 
 * Initial support for package:web (wasm)

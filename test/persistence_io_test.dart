@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:simple_json_persistence/src/persistence_io.dart';
 
 /// How [StoreIo] puts bytes on disk.
@@ -13,14 +14,28 @@ import 'package:simple_json_persistence/src/persistence_io.dart';
 ///
 /// A real crash cannot be staged here, so these test the mechanism that makes
 /// the window impossible — a write beside the target, renamed over it — rather
-/// than the crash itself.
+/// than the crash itself. Failures that need a full disk or a locked file are
+/// staged through [StoreIo.writeData] and [StoreIo.renameFile].
 void main() {
   late Directory dir;
+  late List<Duration> savedRetryDelays;
 
-  setUp(() => dir = Directory.systemTemp.createTempSync('sjp_io_test'));
-  tearDown(() => dir.deleteSync(recursive: true));
+  setUp(() {
+    dir = Directory.systemTemp.createTempSync('sjp_io_test');
+    savedRetryDelays = StoreIo.renameRetryDelays;
+    StoreIo.renameRetryDelays = const [Duration.zero, Duration.zero];
+  });
+  tearDown(() {
+    StoreIo.renameRetryDelays = savedRetryDelays;
+    dir.deleteSync(recursive: true);
+  });
 
-  File target() => File('${dir.path}/store.json');
+  File target() => File(p.join(dir.path, 'store.json'));
+  List<String> names(Directory d) =>
+      d.listSync().map((e) => p.basename(e.path)).toList()..sort();
+
+  FileSystemException diskFull() => const FileSystemException(
+      'No space left on device', 'x', OSError('ENOSPC', 28));
 
   test('saves what it was given', () async {
     await StoreIo(target()).save('{"a":1}');
@@ -39,55 +54,199 @@ void main() {
   test('leaves no temporary behind', () async {
     await StoreIo(target()).save('{"a":1}');
     expect(
-      dir.listSync().map((e) => e.path.split('/').last).toList(),
+      names(dir),
       ['store.json'],
       reason: 'a leftover .writing would accumulate one per save',
     );
   });
 
-  test('writes beside the target, so the rename cannot cross filesystems', () {
+  test('writes beside the target, so the rename cannot cross filesystems',
+      () async {
     // **The load-bearing detail, asserted because it is invisible otherwise.**
     // Across filesystems `rename` degrades to copy-and-delete — the very
-    // non-atomic write this replaces — and it degrades silently. Keeping the
-    // temporary in the target's own directory is what forbids that, so the path
-    // is pinned rather than left to be re-derived by somebody tidying up.
-    expect(
-      '${target().path}.writing',
-      startsWith('${dir.path}/'),
-      reason: 'the temporary must share a directory with the target',
-    );
-  });
-
-  test('a stale temporary from a killed run does not break the next save', () {
-    // Nothing loads a `.writing`, and the next save overwrites it — so a
-    // process killed mid-write costs a stray file and nothing else.
-    final stale = File('${target().path}.writing')
-      ..writeAsStringSync('half a doc');
-    expect(stale.existsSync(), isTrue);
-
-    return StoreIo(target()).save('{"a":1}').then((_) {
-      expect(target().readAsStringSync(), '{"a":1}');
-      expect(stale.existsSync(), isFalse, reason: 'renamed onto the target');
-    });
+    // non-atomic write this replaces — and it degrades silently.
+    final renamed = <String>[];
+    final store = StoreIo(target())
+      ..renameFile = (pending, to) async {
+        renamed.add(pending.path);
+        await pending.rename(to);
+      };
+    await store.save('{"a":1}');
+    expect(renamed, hasLength(1));
+    expect(p.dirname(renamed.single), dir.path,
+        reason: 'the temporary must share a directory with the target');
+    expect(p.basename(renamed.single), matches(r'^store\.json\..+\.writing$'));
   });
 
   test('the old file is intact until the new one is complete', () async {
-    // The closest a test gets to the crash: after the temporary exists and
+    // The closest a test gets to the crash: after the temporary is complete and
     // before the rename, a reader of the target still sees the previous
-    // document in full. Staged by writing the temporary by hand, which is what
-    // `save` does first.
+    // document in full.
     final store = StoreIo(target());
     await store.save('{"a":1}');
 
-    final pending = File('${target().path}.writing');
-    await pending.writeAsString('{"a":2}', flush: true);
-    expect(
-      target().readAsStringSync(),
-      '{"a":1}',
-      reason: 'a half-finished save must not be visible at the target path',
-    );
-
-    await pending.rename(target().path);
+    String? seenBeforeRename;
+    store.renameFile = (pending, to) async {
+      seenBeforeRename = target().readAsStringSync();
+      expect(pending.readAsStringSync(), '{"a":2}');
+      await pending.rename(to);
+    };
+    await store.save('{"a":2}');
+    expect(seenBeforeRename, '{"a":1}',
+        reason: 'a half-finished save must not be visible at the target path');
     expect(target().readAsStringSync(), '{"a":2}');
+  });
+
+  group('concurrent saves', () {
+    // With one fixed temporary name, two saves in flight write into the same
+    // file and the first rename publishes the mix: the long document's tail
+    // behind the short one's head — a corrupt store from two valid saves.
+    final long = '{"a":"${'x' * 100000}"}';
+    const short = '{"a":1}';
+
+    test('through one store, the last call wins', () async {
+      final store = StoreIo(target());
+      for (var i = 0; i < 20; i++) {
+        await Future.wait([store.save(long), store.save(short)]);
+        expect(target().readAsStringSync(), short);
+      }
+      expect(names(dir), ['store.json']);
+    });
+
+    test('through two stores on one file, one whole document wins', () async {
+      // Two isolates or processes: nothing orders them, so either may win,
+      // but whichever does must be a complete document.
+      final a = StoreIo(target());
+      final b = StoreIo(target());
+      for (var i = 0; i < 20; i++) {
+        await Future.wait([a.save(long), b.save(short)]);
+        expect(target().readAsStringSync(), anyOf(long, short));
+      }
+      expect(names(dir), ['store.json']);
+    });
+  });
+
+  group('a failed write', () {
+    test('leaves the target untouched, cleans up and rethrows', () async {
+      final store = StoreIo(target());
+      await store.save('{"a":1}');
+
+      store.writeData = (out, data) async {
+        await out.writeString(data.substring(0, 3));
+        throw diskFull();
+      };
+      await expectLater(
+          store.save('{"a":2}'), throwsA(isA<FileSystemException>()));
+
+      expect(target().readAsStringSync(), '{"a":1}',
+          reason: 'a full disk must never cost the previous version');
+      expect(names(dir), ['store.json'], reason: 'the partial temporary');
+    });
+  });
+
+  group('a failed rename', () {
+    test('is retried, for files that are only briefly held open', () async {
+      var attempts = 0;
+      final store = StoreIo(target())
+        ..renameFile = (pending, to) async {
+          if (++attempts == 1) {
+            throw const FileSystemException('Access is denied', 'x');
+          }
+          await pending.rename(to);
+        };
+      await store.save('{"a":1}');
+      expect(attempts, 2);
+      expect(target().readAsStringSync(), '{"a":1}');
+      expect(names(dir), ['store.json']);
+    });
+
+    test('falls back to writing in place once retries run out', () async {
+      // What Windows does when another process holds the target open without
+      // sharing delete access: the save still lands, just not atomically.
+      final store = StoreIo(target());
+      await store.save('{"a":1}');
+
+      var attempts = 0;
+      store.renameFile = (pending, to) async {
+        attempts++;
+        throw const FileSystemException('Access is denied', 'x');
+      };
+      await store.save('{"a":2}');
+
+      expect(attempts, StoreIo.renameRetryDelays.length + 1);
+      expect(target().readAsStringSync(), '{"a":2}');
+      expect(names(dir), ['store.json']);
+    });
+  });
+
+  group('on POSIX', skip: Platform.isWindows ? 'POSIX only' : null, () {
+    test('keeps the mode of the file it replaces', () async {
+      await StoreIo(target()).save('{"a":1}');
+      Process.runSync('chmod', ['600', target().path]);
+
+      await StoreIo(target()).save('{"a":2}');
+      expect(target().statSync().mode & 0x1ff, 0x180 /* 0600 */);
+      expect(target().readAsStringSync(), '{"a":2}');
+    });
+
+    test('a symlinked store file stays a link to the file it names', () async {
+      final elsewhere = Directory(p.join(dir.path, 'elsewhere'))..createSync();
+      final real = File(p.join(elsewhere.path, 'real.json'))
+        ..writeAsStringSync('{"a":1}');
+      final link = Link(p.join(dir.path, 'store.json'))..createSync(real.path);
+
+      await StoreIo(target()).save('{"a":2}');
+
+      expect(FileSystemEntity.isLinkSync(link.path), isTrue,
+          reason: 'replacing the link would leave the real file behind');
+      expect(real.readAsStringSync(), '{"a":2}');
+      expect(names(elsewhere), ['real.json']);
+      expect(names(dir), ['elsewhere', 'store.json']);
+    });
+
+    test('writes in place when no temporary can be created', () async {
+      // A read-only directory holding a writable file: the atomic way is
+      // impossible, but the save that worked before 2.2.1 must still work.
+      await StoreIo(target()).save('{"a":1}');
+      Process.runSync('chmod', ['555', dir.path]);
+      addTearDown(() => Process.runSync('chmod', ['755', dir.path]));
+
+      await StoreIo(target()).save('{"a":2}');
+      expect(target().readAsStringSync(), '{"a":2}');
+    });
+  });
+
+  group('removeStaleTemporaries', () {
+    test('deletes old temporaries of this store and nothing else', () async {
+      final old = DateTime.now().subtract(const Duration(hours: 2));
+      File touch(String name, {DateTime? modified}) {
+        final f = File(p.join(dir.path, name))..writeAsStringSync('half a doc');
+        if (modified != null) {
+          f.setLastModifiedSync(modified);
+        }
+        return f;
+      }
+
+      touch('store.json', modified: old);
+      touch('store.json.k3x9.writing', modified: old);
+      touch('store.json.writing', modified: old); // name before 2.2.1
+      touch('store.json.fresh1.writing'); // another save in flight
+      touch('other.json.k3x9.writing', modified: old);
+      touch('store.json.bak', modified: old);
+
+      await StoreIo.removeStaleTemporaries(target());
+
+      expect(names(dir), [
+        'other.json.k3x9.writing',
+        'store.json',
+        'store.json.bak',
+        'store.json.fresh1.writing',
+      ]);
+    });
+
+    test('is quiet about a directory that does not exist', () async {
+      await StoreIo.removeStaleTemporaries(
+          File(p.join(dir.path, 'missing', 'store.json')));
+    });
   });
 }
