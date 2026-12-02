@@ -34,11 +34,17 @@ void main() {
   List<String> names(Directory d) =>
       d.listSync().map((e) => p.basename(e.path)).toList()..sort();
 
-  // ENOSPC, or ERROR_DISK_FULL on Windows: the code `save` recognises there.
-  FileSystemException diskFull() => FileSystemException(
-      'No space left on device',
-      'x',
-      OSError('ENOSPC', Platform.isWindows ? 112 : 28));
+  // Staged OS errors, with the code each platform reports for them.
+  FileSystemException osFailure(String message, int posix, int windows) =>
+      FileSystemException(
+          message, 'x', OSError(message, Platform.isWindows ? windows : posix));
+  // EACCES, ERROR_ACCESS_DENIED.
+  FileSystemException accessDenied() => osFailure('Access denied', 13, 5);
+  // ENOSPC, ERROR_DISK_FULL.
+  FileSystemException diskFull() => osFailure('No space', 28, 112);
+  // EDQUOT (122 on Linux and Android, 69 on macOS), ERROR_DISK_QUOTA_EXCEEDED.
+  FileSystemException quotaExceeded() =>
+      osFailure('Quota exceeded', Platform.isMacOS ? 69 : 122, 1295);
 
   test('saves what it was given', () async {
     await StoreIo(target()).save('{"a":1}');
@@ -66,8 +72,9 @@ void main() {
   test('writes beside the target, so the rename cannot cross filesystems',
       () async {
     // **The load-bearing detail, asserted because it is invisible otherwise.**
-    // Across filesystems `rename` degrades to copy-and-delete — the very
-    // non-atomic write this replaces — and it degrades silently.
+    // `rename` is atomic only within one filesystem and fails across two, so a
+    // temporary anywhere else breaks saves — and the obvious repair, copying,
+    // is the very non-atomic write this replaces.
     final renamed = <String>[];
     final store = StoreIo(target())
       ..renameFile = (pending, to) async {
@@ -153,7 +160,7 @@ void main() {
       final store = StoreIo(target())
         ..renameFile = (pending, to) async {
           if (++attempts == 1) {
-            throw const FileSystemException('Access is denied', 'x');
+            throw accessDenied();
           }
           await pending.rename(to);
         };
@@ -172,7 +179,7 @@ void main() {
       var attempts = 0;
       store.renameFile = (pending, to) async {
         attempts++;
-        throw const FileSystemException('Access is denied', 'x');
+        throw accessDenied();
       };
       await store.save('{"a":2}');
 
@@ -181,24 +188,47 @@ void main() {
       expect(names(dir), ['store.json']);
     });
 
-    test('on a full disk is not followed by a write in place', () async {
-      // Writing in place truncates first, and on a full disk the refill is
-      // what fails.
-      final store = StoreIo(target());
-      await store.save('{"a":1}');
+    // Writing in place truncates first, so it is only tried for errors known
+    // to be about permission or locking. For anything else the refill may be
+    // what fails, and the old file must survive.
+    for (final (name, error) in [
+      ('a full disk', diskFull),
+      ('an exhausted quota', quotaExceeded),
+      (
+        'an error without an OS code',
+        () => const FileSystemException('Something broke', 'x')
+      ),
+    ]) {
+      test('on $name is not followed by a write in place', () async {
+        final store = StoreIo(target());
+        await store.save('{"a":1}');
 
-      var attempts = 0;
-      store.renameFile = (pending, to) async {
-        attempts++;
-        throw diskFull();
-      };
-      await expectLater(
-          store.save('{"a":2}'), throwsA(isA<FileSystemException>()));
+        var attempts = 0;
+        store.renameFile = (pending, to) async {
+          attempts++;
+          throw error();
+        };
+        await expectLater(
+            store.save('{"a":2}'), throwsA(isA<FileSystemException>()));
 
-      expect(attempts, StoreIo.renameRetryDelays.length + 1);
-      expect(target().readAsStringSync(), '{"a":1}');
-      expect(names(dir), ['store.json'], reason: 'the complete temporary');
-    });
+        expect(attempts, StoreIo.renameRetryDelays.length + 1);
+        expect(target().readAsStringSync(), '{"a":1}');
+        expect(names(dir), ['store.json'], reason: 'the complete temporary');
+      });
+    }
+  });
+
+  test('delete waits for a save in flight', () async {
+    // Otherwise the save's rename brings the file back right after the delete.
+    final store = StoreIo(target());
+    await store.save('{"a":1}');
+
+    final saving = store.save('{"a":2}');
+    final deleting = store.delete();
+    await Future.wait([saving, deleting]);
+
+    expect(target().existsSync(), isFalse);
+    expect(names(dir), isEmpty);
   });
 
   group('on POSIX', skip: Platform.isWindows ? 'POSIX only' : null, () {

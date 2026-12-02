@@ -11,10 +11,14 @@
     one store are applied in call order.
   * A symlinked store file stays a symlink, and on Linux and macOS the file's
     permissions are kept.
-  * If the safe way is not possible, the file is written in place as before:
-    when no temporary file can be created next to the store, or when the rename
-    still fails after a few retries (Windows, when another process holds the
-    file open).
+  * If the safe way is not allowed, the file is written in place as before:
+    when creating a temporary file next to the store is denied, or when the
+    rename is still denied after a few retries (Windows, when another process
+    holds the file open). Only permission and locking errors take this path;
+    any other error (full disk, quota, I/O) is rethrown with the old file
+    untouched.
+  * `delete()` waits for saves in flight, which could otherwise recreate the
+    file right after it was deleted.
   * Temporary files left behind by a killed process are deleted when the store
     is next opened.
 

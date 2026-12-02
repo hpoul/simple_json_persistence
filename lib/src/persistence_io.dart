@@ -53,13 +53,15 @@ class StoreIo extends Store {
 
   final File _file;
 
+  /// Queued behind saves in flight, whose rename would otherwise bring the file
+  /// back right after it was deleted.
   @override
-  Future<void> delete() async {
-    if (!_file.existsSync()) {
-      return;
-    }
-    await _file.delete();
-  }
+  Future<void> delete() => _saveLock.synchronized(() async {
+        if (!_file.existsSync()) {
+          return;
+        }
+        await _file.delete();
+      });
 
   @override
   Future<bool> exists() async {
@@ -85,9 +87,12 @@ class StoreIo extends Store {
   /// one and never a prefix of either.
   ///
   /// **The temporary sits next to the target rather than in a temp directory**,
-  /// and that is the load-bearing detail: across filesystems `rename` degrades
-  /// to copy-and-delete, which is exactly the non-atomic write this replaces,
-  /// and it would degrade silently.
+  /// and that is the load-bearing detail: `rename` is atomic only within one
+  /// filesystem, and across two it fails outright — EXDEV on Linux and macOS,
+  /// and on Windows `MoveFileEx` is not allowed to copy. A temporary in the
+  /// system temp directory would make every save on another volume fail, and
+  /// the obvious repair, copying instead, is the non-atomic write this
+  /// replaces.
   ///
   /// **Every save gets its own temporary**, named
   /// `<file>.<random>.writing`. Two saves sharing one name — two isolates, two
@@ -111,12 +116,14 @@ class StoreIo extends Store {
   ///   copy of the old file, because `File.copy` keeps the mode, and is then
   ///   truncated and filled. Otherwise a file somebody restricted to `0600`
   ///   would come back with the umask default after the first save.
-  /// * **When the safe way is impossible, the file is written in place**, as it
-  ///   was before 2.2.1: when no temporary can be created next to the target
-  ///   (a read-only directory holding a writable file), or when `rename` still
-  ///   fails after a few short retries. The retries are for Windows, where
-  ///   `MoveFileEx` refuses to replace a file that another process — a virus
-  ///   scanner, an indexer, a second instance reading the store — has open.
+  /// * **When the safe way is not allowed, the file is written in place**, as
+  ///   it was before 2.2.1: when no temporary may be created next to the
+  ///   target (a read-only directory holding a writable file), or when
+  ///   `rename` is still refused after a few short retries. The retries are for
+  ///   Windows, where `MoveFileEx` refuses to replace a file that another
+  ///   process — a virus scanner, an indexer, a second instance reading the
+  ///   store — has open. Only permission and locking errors qualify, see
+  ///   [_mayWriteInPlace]; anything else is rethrown with the target untouched.
   @override
   Future<void> save(String data) => _saveLock.synchronized(() => _save(data));
 
@@ -157,9 +164,7 @@ class StoreIo extends Store {
       out = await _createPending(target, pending);
     } on FileSystemException catch (e) {
       await _deleteQuietly(pending);
-      if (_isDiskFull(e)) {
-        // Writing in place on a full disk truncates the target and then fails
-        // to refill it, which is the one outcome this method exists to prevent.
+      if (!_mayWriteInPlace(e)) {
         rethrow;
       }
       _logger.warning(
@@ -181,9 +186,7 @@ class StoreIo extends Store {
     try {
       await _renameWithRetries(pending, target.path);
     } on FileSystemException catch (e) {
-      if (_isDiskFull(e)) {
-        // As above: `rename` can need room for a directory entry, and writing
-        // in place on a full disk is what must not happen.
+      if (!_mayWriteInPlace(e)) {
         await _deleteQuietly(pending);
         rethrow;
       }
@@ -244,11 +247,24 @@ class StoreIo extends Store {
     await renameFile(pending, target);
   }
 
-  /// ENOSPC on Linux and macOS, ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL on
+  /// Whether [e] means "not allowed here" rather than "this write cannot
+  /// succeed", so that writing the target in place is worth a try.
+  ///
+  /// **An allowlist, because the in-place write truncates first.** On a full
+  /// disk, an exhausted quota or a failing device it would empty the target and
+  /// then fail to refill it, the one outcome [save] exists to prevent — so
+  /// every error not known to be about permission or locking is rethrown with
+  /// the target untouched. Both `rename` and creating the temporary can fail
+  /// for those reasons, since each needs room for a directory entry.
+  ///
+  /// EPERM and EACCES on Linux and macOS (the numbers agree on both);
+  /// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION on
   /// Windows.
-  static bool _isDiskFull(FileSystemException e) {
+  static bool _mayWriteInPlace(FileSystemException e) {
     final code = e.osError?.errorCode;
-    return Platform.isWindows ? code == 39 || code == 112 : code == 28;
+    return Platform.isWindows
+        ? const {5, 32, 33}.contains(code)
+        : const {1, 13}.contains(code);
   }
 
   static Future<void> _deleteQuietly(File file) async {
