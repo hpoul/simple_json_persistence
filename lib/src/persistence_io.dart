@@ -181,6 +181,12 @@ class StoreIo extends Store {
     try {
       await _renameWithRetries(pending, target.path);
     } on FileSystemException catch (e) {
+      if (_isDiskFull(e)) {
+        // As above: `rename` can need room for a directory entry, and writing
+        // in place on a full disk is what must not happen.
+        await _deleteQuietly(pending);
+        rethrow;
+      }
       _logger.warning(
           'Cannot rename $pending over $target, writing in place instead.', e);
       try {

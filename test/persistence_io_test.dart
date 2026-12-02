@@ -34,8 +34,11 @@ void main() {
   List<String> names(Directory d) =>
       d.listSync().map((e) => p.basename(e.path)).toList()..sort();
 
-  FileSystemException diskFull() => const FileSystemException(
-      'No space left on device', 'x', OSError('ENOSPC', 28));
+  // ENOSPC, or ERROR_DISK_FULL on Windows: the code `save` recognises there.
+  FileSystemException diskFull() => FileSystemException(
+      'No space left on device',
+      'x',
+      OSError('ENOSPC', Platform.isWindows ? 112 : 28));
 
   test('saves what it was given', () async {
     await StoreIo(target()).save('{"a":1}');
@@ -176,6 +179,25 @@ void main() {
       expect(attempts, StoreIo.renameRetryDelays.length + 1);
       expect(target().readAsStringSync(), '{"a":2}');
       expect(names(dir), ['store.json']);
+    });
+
+    test('on a full disk is not followed by a write in place', () async {
+      // Writing in place truncates first, and on a full disk the refill is
+      // what fails.
+      final store = StoreIo(target());
+      await store.save('{"a":1}');
+
+      var attempts = 0;
+      store.renameFile = (pending, to) async {
+        attempts++;
+        throw diskFull();
+      };
+      await expectLater(
+          store.save('{"a":2}'), throwsA(isA<FileSystemException>()));
+
+      expect(attempts, StoreIo.renameRetryDelays.length + 1);
+      expect(target().readAsStringSync(), '{"a":1}');
+      expect(names(dir), ['store.json'], reason: 'the complete temporary');
     });
   });
 
