@@ -296,6 +296,21 @@ void main() {
       ]);
     });
 
+    test('runs when the backend opens a store', () async {
+      // The cleanup is only worth anything if opening a store triggers it.
+      final orphan = File(p.join(dir.path, 'store.json.k3x9.writing'))
+        ..writeAsStringSync('half a doc')
+        ..setLastModifiedSync(
+            DateTime.now().subtract(const Duration(hours: 2)));
+      File(p.join(dir.path, 'store.json')).writeAsStringSync('{"a":1}');
+
+      final store =
+          await createStoreBackend(() async => dir.path).storeForFile('store');
+
+      expect(orphan.existsSync(), isFalse);
+      expect(await store.load(), '{"a":1}');
+    });
+
     test('is quiet about a directory that does not exist', () async {
       await StoreIo.removeStaleTemporaries(
           File(p.join(dir.path, 'missing', 'store.json')));
