@@ -115,7 +115,10 @@ class StoreIo extends Store {
   /// * **Permissions survive on Linux and macOS**: the temporary starts as a
   ///   copy of the old file, because `File.copy` keeps the mode, and is then
   ///   truncated and filled. Otherwise a file somebody restricted to `0600`
-  ///   would come back with the umask default after the first save.
+  ///   would come back with the umask default after the first save. On Linux
+  ///   and Android the copy is itself created under the umask, so a restricted
+  ///   mode survives, but bits the umask masks (a file widened to `0666`) do
+  ///   not.
   /// * **When the safe way is not allowed, the file is written in place**, as
   ///   it was before 2.2.1: when no temporary may be created next to the
   ///   target (a read-only directory holding a writable file), or when

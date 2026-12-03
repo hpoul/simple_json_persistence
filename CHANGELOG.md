@@ -20,7 +20,7 @@
   * `delete()` waits for saves in flight, which could otherwise recreate the
     file right after it was deleted.
   * Temporary files left behind by a killed process are deleted when the store
-    is next opened.
+    is next opened, once they are more than an hour old.
 
 ## 2.2.0
 
